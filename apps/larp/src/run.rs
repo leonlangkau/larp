@@ -870,6 +870,7 @@ mod prompt_style_tests {
 /// environment does not set is set from it, each budget the command line
 /// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
+    options_rt();
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -1078,5 +1079,92 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+/// The `options.ini` of the Larp folder: in the folder above larp.exe's (`Larp\bin\larp.exe`,
+/// as the release is laid out), else beside larp.exe, else in the current folder (the
+/// launchers start larp from the Larp folder).
+fn options_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let bin = exe.as_deref().and_then(Path::parent);
+    let mut places = Vec::new();
+    places.extend(bin.and_then(Path::parent).map(|root| root.join("options.ini")));
+    places.extend(bin.map(|bin| bin.join("options.ini")));
+    places.extend(std::env::current_dir().ok().map(|cwd| cwd.join("options.ini")));
+    places.into_iter().find(|p| p.is_file())
+}
+
+/// What `rt = <value>` in the text of an `options.ini` asks of ray tracing: `Ok` with
+/// `LARP_RT`'s value (`off` or `hardware`), `Err` with a value that is neither, `None` where
+/// the key is not there or is left at `default`. `key = value` lines, the key in any case, a
+/// `;` or `#` comment after the value dropped; the key's last line counts.
+fn options_rt_value(text: &str) -> Option<Result<&'static str, String>> {
+    let value = text
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split([';', '#']).next()?.split_once('=')?;
+            k.trim().eq_ignore_ascii_case("rt").then(|| v.trim().to_ascii_lowercase())
+        })
+        .next_back()?;
+    match value.as_str() {
+        "" | "default" => None,
+        "off" => Some(Ok("off")),
+        "hardware" => Some(Ok("hardware")),
+        _ => Some(Err(value)),
+    }
+}
+
+/// `rt = off` or `rt = hardware` in `options.ini` ([`options_path`]) sets `LARP_RT`
+/// (`larp_gpu`'s rt.rs: off, every ray the title traces misses and no ray-tracing structure is
+/// built) where the environment does not set it. Run before anything reads the variable.
+fn options_rt() {
+    const VAR: &str = "LARP_RT";
+    if std::env::var_os(VAR).is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    let Some(path) = options_path() else { return };
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    match options_rt_value(&text) {
+        Some(Ok(to)) => {
+            // SAFETY: at the start, before any thread of ours reads the environment.
+            unsafe { std::env::set_var(VAR, to) };
+            // Left out of a restart from the menu, so that the new run reads the file again.
+            larp_hle::settings::set_by_menu(VAR);
+            println!("settings       options.ini: {VAR}={to} ({})", path.display());
+        }
+        Some(Err(other)) => {
+            println!("settings       options.ini: rt = {other} is neither off nor hardware; ignored ({})", path.display());
+        }
+        None => {}
+    }
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::options_rt_value;
+
+    #[test]
+    fn rt_reads_off_and_hardware_in_any_case_with_comments() {
+        assert_eq!(options_rt_value("rt = off"), Some(Ok("off")));
+        assert_eq!(options_rt_value("stream_budget = 2000\r\nRT=OFF ; no ray tracing\r\n"), Some(Ok("off")));
+        assert_eq!(options_rt_value("rt = hardware # the default"), Some(Ok("hardware")));
+    }
+
+    #[test]
+    fn rt_absent_default_or_commented_out_asks_nothing() {
+        assert_eq!(options_rt_value(""), None);
+        assert_eq!(options_rt_value("stream_budget = 2000\ncard_budget = 6144\n"), None);
+        assert_eq!(options_rt_value("rt = default"), None);
+        assert_eq!(options_rt_value("rt ="), None);
+        assert_eq!(options_rt_value("; rt = off"), None);
+        // Another key that ends in the same letters is not this one.
+        assert_eq!(options_rt_value("smart = off"), None);
+    }
+
+    #[test]
+    fn rt_last_line_counts_and_an_unknown_value_is_reported() {
+        assert_eq!(options_rt_value("rt = off\nrt = hardware\n"), Some(Ok("hardware")));
+        assert_eq!(options_rt_value("rt = software"), Some(Err("software".to_owned())));
     }
 }
